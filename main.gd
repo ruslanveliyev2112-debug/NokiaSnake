@@ -125,10 +125,11 @@ var touch_start: Vector2 = Vector2.ZERO
 var active_dir_btn: String = ""
 var mouse_was_down: bool = false
 
-# Для двойного нажатия (2D <-> 3D)
+# Защита от двойного срабатывания и настоящий двойной тап (2D <-> 3D)
+var last_press_time: float = -10.0
 var last_tap_time: float = -10.0
 var last_tap_pos: Vector2 = Vector2.ZERO
-const DOUBLE_TAP_WINDOW: float = 0.34
+const DOUBLE_TAP_WINDOW: float = 0.30
 
 var particles: Array[Dictionary] = []
 var particles_3d: Array[Dictionary] = []
@@ -172,6 +173,7 @@ func _ready() -> void:
 	offset_y = 148.0
 	Engine.max_fps = 120
 	if OS.has_feature("mobile"):
+		DisplayServer.screen_set_orientation(DisplayServer.SCREEN_PORTRAIT)
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN)
 	stars_3d.clear()
 	for _i in range(42):
@@ -357,7 +359,6 @@ func spawn_particles(cell: Vector2i, color: Color, count: int = 12) -> void:
 			"life": 0.42,
 			"color": color
 		})
-	# 3D-частицы в координатах сетки
 	for i in range(count):
 		var ang: float = (TAU / float(count)) * i + randf_range(-0.25, 0.25)
 		var spd3: float = randf_range(2.2, 5.2)
@@ -396,12 +397,14 @@ func project_3d(gx: float, gy: float, height_px: float = 0.0) -> Vector2:
 func _process(delta: float) -> void:
 	anim_time += delta
 
-	var mouse_down: bool = Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
-	if mouse_down and not mouse_was_down:
-		handle_press(get_local_mouse_position())
-	elif not mouse_down:
-		active_dir_btn = ""
-	mouse_was_down = mouse_down
+	# Резервный опрос мыши работает ТОЛЬКО на ПК, чтобы на телефоне не было двойного клика
+	if not OS.has_feature("mobile"):
+		var mouse_down: bool = Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+		if mouse_down and not mouse_was_down:
+			handle_press(get_local_mouse_position())
+		elif not mouse_down:
+			active_dir_btn = ""
+		mouse_was_down = mouse_down
 
 	for i in range(particles.size() - 1, -1, -1):
 		var p_pos: Vector2 = particles[i]["pos"]
@@ -559,6 +562,11 @@ func check_double_tap(pos: Vector2) -> bool:
 	return false
 
 func handle_press(pos: Vector2) -> void:
+	# Защита от дребезга / двойного вызова одного и того же касания
+	if anim_time - last_press_time < 0.08:
+		return
+	last_press_time = anim_time
+
 	match state:
 		State.SPLASH:
 			if btn_splash_play.has_point(pos):
@@ -627,7 +635,6 @@ func handle_press(pos: Vector2) -> void:
 					active_dir_btn = d
 					apply_dir_name(d)
 					return
-			# Двойное нажатие по игровому полю переключает 2D <-> 3D
 			check_double_tap(pos)
 		State.GAME_OVER:
 			if btn_restart.has_point(pos): start_game()
@@ -644,7 +651,7 @@ func _input(event: InputEvent) -> void:
 		if state == State.SPLASH: state = State.MENU
 		elif state == State.MENU or state == State.GAME_OVER: start_game()
 
-	if event is InputEventMouseMotion and active_dir_btn != "" and state == State.PLAYING and control_mode == "buttons":
+	if not OS.has_feature("mobile") and event is InputEventMouseMotion and active_dir_btn != "" and state == State.PLAYING and control_mode == "buttons":
 		var d: String = check_dir_button(get_local_mouse_position())
 		if d != "" and d != active_dir_btn:
 			active_dir_btn = d
@@ -723,31 +730,26 @@ func draw_3d_scene() -> void:
 	var obs_border_col: Color = t["obs_border"]
 	var muted_col: Color = t["muted"]
 
-	# Горизонт и звёзды над 3D-ареной
 	var horizon_y: float = offset_y + 155.0
 	draw_rect(Rect2(0.0, 140.0, VIEW_W, horizon_y - 140.0), grid_col.darkened(0.65), true)
 	for i in range(stars_3d.size()):
 		var sp: Vector2 = stars_3d[i]
 		var twinkle: float = 0.25 + 0.55 * abs(sin(anim_time * 1.8 + float(i) * 0.9))
 		draw_circle(sp, 1.6 if i % 3 != 0 else 2.6, Color(head_col.r, head_col.g, head_col.b, twinkle))
-	# Неоновое свечение линии горизонта
 	draw_line(Vector2(0.0, horizon_y), Vector2(VIEW_W, horizon_y), Color(border_col.r, border_col.g, border_col.b, 0.45), 6.0)
 	draw_line(Vector2(0.0, horizon_y), Vector2(VIEW_W, horizon_y), head_col.darkened(0.2), 1.5)
 
-	# Пол арены в перспективе
 	var fl_tl: Vector2 = project_3d(0.0, 0.0, 0.0)
 	var fl_tr: Vector2 = project_3d(GRID_WIDTH, 0.0, 0.0)
 	var fl_br: Vector2 = project_3d(GRID_WIDTH, GRID_HEIGHT, 0.0)
 	var fl_bl: Vector2 = project_3d(0.0, GRID_HEIGHT, 0.0)
 	draw_colored_polygon(PackedVector2Array([fl_tl, fl_tr, fl_br, fl_bl]), grid_col.darkened(0.38))
 
-	# Сетка пола
 	for x in range(GRID_WIDTH + 1):
 		draw_line(project_3d(x, 0.0, 0.0), project_3d(x, GRID_HEIGHT, 0.0), grid_col.lightened(0.15), 1.1)
 	for y in range(GRID_HEIGHT + 1):
 		draw_line(project_3d(0.0, y, 0.0), project_3d(GRID_WIDTH, y, 0.0), grid_col.lightened(0.15), 1.1)
 
-	# 3D-бортики (задняя, левая и правая стены)
 	var wall_h: float = 30.0
 	var wt_tl: Vector2 = project_3d(0.0, 0.0, wall_h)
 	var wt_tr: Vector2 = project_3d(GRID_WIDTH, 0.0, wall_h)
@@ -761,7 +763,6 @@ func draw_3d_scene() -> void:
 	draw_line(wt_tr, wt_br, border_col.lightened(0.25), 2.2)
 	draw_polyline(PackedVector2Array([fl_tl, fl_tr, fl_br, fl_bl, fl_tl]), border_col.lightened(0.1), 3.0)
 
-	# Плавные позиции сегментов змейки
 	var prog: float = clamp(move_timer / move_delay, 0.0, 1.0)
 	if state == State.GAME_OVER or paused:
 		prog = 1.0
@@ -776,13 +777,11 @@ func draw_3d_scene() -> void:
 			gy = lerp(float(prev.y), float(curr.y), prog)
 		snake_gpos.append(Vector2(gx + 0.5, gy + 0.5))
 
-	# Сначала рисуем тени на полу
 	for p3 in snake_gpos:
 		var sh: Vector2 = project_3d(p3.x, p3.y, 0.0)
 		var r_sh: float = 17.5 * persp_at(p3.y)
 		draw_circle(sh, r_sh, Color(0, 0, 0, 0.34))
 
-	# Соединительные цилиндры между соседними сегментами (чтобы змейка была гладкой)
 	for i in range(snake_gpos.size() - 1):
 		var a: Vector2 = snake_gpos[i]
 		var b: Vector2 = snake_gpos[i + 1]
@@ -795,7 +794,6 @@ func draw_3d_scene() -> void:
 			draw_line(pa_bot, pb_bot, outline_col, 31.0 * avg_p, true)
 			draw_line(pa_top, pb_top, body_col, 26.0 * avg_p, true)
 
-	# Сортируем все объёмные объекты по глубине
 	var draw_list: Array[Dictionary] = []
 	for obs in obstacles:
 		draw_list.append({"y": float(obs.y) + 0.5, "type": "obs", "pos": obs})
@@ -844,7 +842,6 @@ func draw_3d_scene() -> void:
 				var r: float = (18.5 if is_head else 16.0) * sp
 				var bot: Vector2 = project_3d(gp.x, gp.y, 7.0)
 				var top: Vector2 = project_3d(gp.x, gp.y, 17.5 if is_head else 15.5)
-				# Объёмный нижний контур-сфера + верхняя сфера + блик
 				draw_circle(bot, r, outline_col)
 				draw_circle(top, r * 0.96, head_col if is_head else body_col)
 				draw_circle(top + Vector2(-r * 0.28, -r * 0.3), r * 0.28, Color(1, 1, 1, 0.35 if is_head else 0.22))
