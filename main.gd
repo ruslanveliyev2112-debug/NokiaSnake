@@ -96,6 +96,7 @@ var wrap_walls: bool = true
 var crt_enabled: bool = true
 var sound_enabled: bool = true
 var vibrate_enabled: bool = true
+var is_3d_mode: bool = false
 var high_score: int = 0
 
 var snake: Array[Vector2i] = []
@@ -122,8 +123,16 @@ var move_delay: float = 0.145
 var anim_time: float = 0.0
 var touch_start: Vector2 = Vector2.ZERO
 var active_dir_btn: String = ""
+var mouse_was_down: bool = false
+
+# Для двойного нажатия (2D <-> 3D)
+var last_tap_time: float = -10.0
+var last_tap_pos: Vector2 = Vector2.ZERO
+const DOUBLE_TAP_WINDOW: float = 0.34
 
 var particles: Array[Dictionary] = []
+var particles_3d: Array[Dictionary] = []
+var stars_3d: Array[Vector2] = []
 var audio_player: AudioStreamPlayer
 
 var btn_splash_play: Rect2 = Rect2(180, 760, 360, 90)
@@ -139,8 +148,10 @@ var btn_sound: Rect2 = Rect2(95, 868, 255, 58)
 var btn_vibrate: Rect2 = Rect2(370, 868, 255, 58)
 var btn_menu_start: Rect2 = Rect2(150, 955, 420, 86)
 
-var btn_pause: Rect2 = Rect2(545, 34, 130, 58)
 var btn_to_menu: Rect2 = Rect2(45, 34, 150, 58)
+var btn_toggle_3d: Rect2 = Rect2(295, 34, 130, 58)
+var btn_pause: Rect2 = Rect2(545, 34, 130, 58)
+
 var btn_up: Rect2 = Rect2(290, 1005, 140, 80)
 var btn_down: Rect2 = Rect2(290, 1170, 140, 80)
 var btn_left: Rect2 = Rect2(130, 1088, 140, 80)
@@ -162,9 +173,14 @@ func _ready() -> void:
 	Engine.max_fps = 120
 	if OS.has_feature("mobile"):
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN)
+	stars_3d.clear()
+	for _i in range(42):
+		stars_3d.append(Vector2(randf_range(24.0, VIEW_W - 24.0), randf_range(148.0, 330.0)))
 	load_settings()
 	setup_audio()
 	apply_speed_level()
+	set_process(true)
+	set_process_input(true)
 	queue_redraw()
 
 func setup_audio() -> void:
@@ -196,6 +212,12 @@ func vibrate(ms: int) -> void:
 	if vibrate_enabled:
 		Input.vibrate_handheld(ms)
 
+func toggle_3d_mode() -> void:
+	is_3d_mode = not is_3d_mode
+	save_settings()
+	play_beep(920.0 if is_3d_mode else 460.0, 0.06, -9.0)
+	vibrate(25)
+
 func load_settings() -> void:
 	var cfg: ConfigFile = ConfigFile.new()
 	if cfg.load("user://save.cfg") == OK:
@@ -209,6 +231,7 @@ func load_settings() -> void:
 		crt_enabled = bool(cfg.get_value("settings", "crt_enabled", true))
 		sound_enabled = bool(cfg.get_value("settings", "sound_enabled", true))
 		vibrate_enabled = bool(cfg.get_value("settings", "vibrate_enabled", true))
+		is_3d_mode = bool(cfg.get_value("settings", "is_3d_mode", false))
 
 func save_settings() -> void:
 	var cfg: ConfigFile = ConfigFile.new()
@@ -222,6 +245,7 @@ func save_settings() -> void:
 	cfg.set_value("settings", "crt_enabled", crt_enabled)
 	cfg.set_value("settings", "sound_enabled", sound_enabled)
 	cfg.set_value("settings", "vibrate_enabled", vibrate_enabled)
+	cfg.set_value("settings", "is_3d_mode", is_3d_mode)
 	cfg.save("user://save.cfg")
 
 func apply_speed_level() -> void:
@@ -293,6 +317,7 @@ func start_game() -> void:
 	apply_speed_level()
 	generate_obstacles()
 	particles.clear()
+	particles_3d.clear()
 	spawn_food()
 	state = State.PLAYING
 	queue_redraw()
@@ -332,6 +357,20 @@ func spawn_particles(cell: Vector2i, color: Color, count: int = 12) -> void:
 			"life": 0.42,
 			"color": color
 		})
+	# 3D-частицы в координатах сетки
+	for i in range(count):
+		var ang: float = (TAU / float(count)) * i + randf_range(-0.25, 0.25)
+		var spd3: float = randf_range(2.2, 5.2)
+		particles_3d.append({
+			"gx": float(cell.x) + 0.5,
+			"gy": float(cell.y) + 0.5,
+			"h": 18.0,
+			"vgx": cos(ang) * spd3,
+			"vgy": sin(ang) * spd3,
+			"vh": randf_range(55.0, 125.0),
+			"life": 0.52,
+			"color": color
+		})
 
 func cell_to_px(cell: Vector2i) -> Vector2:
 	return Vector2(
@@ -339,8 +378,30 @@ func cell_to_px(cell: Vector2i) -> Vector2:
 		offset_y + cell.y * CELL_SIZE + CELL_SIZE * 0.5
 	)
 
+func persp_at(gy: float) -> float:
+	return lerp(0.54, 1.04, clamp(gy / float(GRID_HEIGHT), 0.0, 1.0))
+
+func project_3d(gx: float, gy: float, height_px: float = 0.0) -> Vector2:
+	var t_y: float = clamp(gy / float(GRID_HEIGHT), 0.0, 1.0)
+	var persp: float = lerp(0.54, 1.04, t_y)
+	var center_x: float = VIEW_W * 0.5
+	var norm_x: float = (gx - float(GRID_WIDTH) * 0.5) / (float(GRID_WIDTH) * 0.5)
+	var half_w: float = (float(GRID_WIDTH) * CELL_SIZE * 0.5) * persp
+	var px: float = center_x + norm_x * half_w
+	var top_y: float = offset_y + 155.0
+	var bot_y: float = offset_y + float(GRID_HEIGHT) * CELL_SIZE - 12.0
+	var py: float = lerp(top_y, bot_y, pow(t_y, 1.18))
+	return Vector2(px, py - height_px * persp)
+
 func _process(delta: float) -> void:
 	anim_time += delta
+
+	var mouse_down: bool = Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	if mouse_down and not mouse_was_down:
+		handle_press(get_local_mouse_position())
+	elif not mouse_down:
+		active_dir_btn = ""
+	mouse_was_down = mouse_down
 
 	for i in range(particles.size() - 1, -1, -1):
 		var p_pos: Vector2 = particles[i]["pos"]
@@ -350,6 +411,15 @@ func _process(delta: float) -> void:
 		particles[i]["life"] = p_life - delta
 		if float(particles[i]["life"]) <= 0.0:
 			particles.remove_at(i)
+
+	for i in range(particles_3d.size() - 1, -1, -1):
+		particles_3d[i]["gx"] = float(particles_3d[i]["gx"]) + float(particles_3d[i]["vgx"]) * delta
+		particles_3d[i]["gy"] = float(particles_3d[i]["gy"]) + float(particles_3d[i]["vgy"]) * delta
+		particles_3d[i]["vh"] = float(particles_3d[i]["vh"]) - 240.0 * delta
+		particles_3d[i]["h"] = max(2.0, float(particles_3d[i]["h"]) + float(particles_3d[i]["vh"]) * delta)
+		particles_3d[i]["life"] = float(particles_3d[i]["life"]) - delta
+		if float(particles_3d[i]["life"]) <= 0.0:
+			particles_3d.remove_at(i)
 
 	if state == State.PLAYING and not paused:
 		if bonus_active:
@@ -406,7 +476,7 @@ func move_snake() -> void:
 		combo_count += 1
 		combo_timer = COMBO_WINDOW
 		score += 10 * speed_level * current_combo_mult()
-		spawn_particles(food, food_col, 12)
+		spawn_particles(food, food_col, 14)
 		play_beep(760.0 + speed_level * 40.0 + combo_count * 25.0, 0.07, -7.0)
 		vibrate(35)
 		move_delay = max(0.06, move_delay - 0.0025)
@@ -420,7 +490,7 @@ func move_snake() -> void:
 		bonus_active = false
 		bonus_timer = 0.0
 		score += 30 * speed_level * current_combo_mult() * urgency
-		spawn_particles(bonus_food, bonus_col, 22)
+		spawn_particles(bonus_food, bonus_col, 24)
 		play_beep(1240.0, 0.14, -5.0)
 		vibrate(75)
 
@@ -475,6 +545,19 @@ func apply_dir_name(dir_name: String) -> void:
 		"left": try_set_dir(Vector2i.LEFT)
 		"right": try_set_dir(Vector2i.RIGHT)
 
+func check_double_tap(pos: Vector2) -> bool:
+	var board_rect: Rect2 = Rect2(offset_x, offset_y, GRID_WIDTH * CELL_SIZE, GRID_HEIGHT * CELL_SIZE)
+	if not board_rect.has_point(pos):
+		return false
+	var is_double: bool = (anim_time - last_tap_time) <= DOUBLE_TAP_WINDOW and pos.distance_to(last_tap_pos) <= 90.0
+	if is_double:
+		last_tap_time = -10.0
+		toggle_3d_mode()
+		return true
+	last_tap_time = anim_time
+	last_tap_pos = pos
+	return false
+
 func handle_press(pos: Vector2) -> void:
 	match state:
 		State.SPLASH:
@@ -518,6 +601,9 @@ func handle_press(pos: Vector2) -> void:
 				paused = not paused
 				active_dir_btn = ""
 				return
+			if btn_toggle_3d.has_point(pos):
+				toggle_3d_mode()
+				return
 			if btn_to_menu.has_point(pos):
 				state = State.MENU
 				paused = false
@@ -540,6 +626,9 @@ func handle_press(pos: Vector2) -> void:
 				if d != "":
 					active_dir_btn = d
 					apply_dir_name(d)
+					return
+			# Двойное нажатие по игровому полю переключает 2D <-> 3D
+			check_double_tap(pos)
 		State.GAME_OVER:
 			if btn_restart.has_point(pos): start_game()
 			elif btn_gameover_menu.has_point(pos): state = State.MENU
@@ -555,16 +644,8 @@ func _input(event: InputEvent) -> void:
 		if state == State.SPLASH: state = State.MENU
 		elif state == State.MENU or state == State.GAME_OVER: start_game()
 
-	if event is InputEventMouseButton:
-		var mb: InputEventMouseButton = event
-		if mb.button_index == MOUSE_BUTTON_LEFT:
-			if mb.pressed:
-				handle_press(mb.position)
-			else:
-				active_dir_btn = ""
-	elif event is InputEventMouseMotion and active_dir_btn != "" and state == State.PLAYING and control_mode == "buttons":
-		var mm: InputEventMouseMotion = event
-		var d: String = check_dir_button(mm.position)
+	if event is InputEventMouseMotion and active_dir_btn != "" and state == State.PLAYING and control_mode == "buttons":
+		var d: String = check_dir_button(get_local_mouse_position())
 		if d != "" and d != active_dir_btn:
 			active_dir_btn = d
 			apply_dir_name(d)
@@ -603,6 +684,191 @@ func draw_centered_text(text: String, y: float, size: int, color: Color, center_
 	var font: Font = ThemeDB.fallback_font
 	var w: float = font.get_string_size(text, HORIZONTAL_ALIGNMENT_CENTER, -1, size).x
 	draw_string(font, Vector2(center_x - w * 0.5, y), text, HORIZONTAL_ALIGNMENT_LEFT, -1, size, color)
+
+func draw_3d_box(gx: float, gy: float, w: float, d: float, h: float, top_col: Color, side_col: Color, border_col: Color) -> void:
+	var x0: float = gx
+	var x1: float = gx + w
+	var y0: float = gy
+	var y1: float = gy + d
+
+	var b_bl: Vector2 = project_3d(x0, y1, 0.0)
+	var b_br: Vector2 = project_3d(x1, y1, 0.0)
+	var b_tl: Vector2 = project_3d(x0, y0, 0.0)
+	var b_tr: Vector2 = project_3d(x1, y0, 0.0)
+
+	var t_bl: Vector2 = project_3d(x0, y1, h)
+	var t_br: Vector2 = project_3d(x1, y1, h)
+	var t_tl: Vector2 = project_3d(x0, y0, h)
+	var t_tr: Vector2 = project_3d(x1, y0, h)
+
+	var side_dark: Color = side_col.darkened(0.24)
+	draw_colored_polygon(PackedVector2Array([b_bl, b_br, t_br, t_bl]), side_col)
+	if gx + w * 0.5 > float(GRID_WIDTH) * 0.5:
+		draw_colored_polygon(PackedVector2Array([b_tl, b_bl, t_bl, t_tl]), side_dark)
+	else:
+		draw_colored_polygon(PackedVector2Array([b_tr, b_br, t_br, t_tr]), side_dark)
+	draw_colored_polygon(PackedVector2Array([t_tl, t_tr, t_br, t_bl]), top_col)
+	draw_polyline(PackedVector2Array([t_tl, t_tr, t_br, t_bl, t_tl]), border_col, 1.8)
+
+func draw_3d_scene() -> void:
+	var t: Dictionary = theme()
+	var grid_col: Color = t["grid"]
+	var border_col: Color = t["border"]
+	var head_col: Color = t["head"]
+	var body_col: Color = t["body"]
+	var outline_col: Color = t["outline"]
+	var food_col: Color = t["food"]
+	var bonus_col: Color = t["bonus"]
+	var obs_col: Color = t["obs"]
+	var obs_border_col: Color = t["obs_border"]
+	var muted_col: Color = t["muted"]
+
+	# Горизонт и звёзды над 3D-ареной
+	var horizon_y: float = offset_y + 155.0
+	draw_rect(Rect2(0.0, 140.0, VIEW_W, horizon_y - 140.0), grid_col.darkened(0.65), true)
+	for i in range(stars_3d.size()):
+		var sp: Vector2 = stars_3d[i]
+		var twinkle: float = 0.25 + 0.55 * abs(sin(anim_time * 1.8 + float(i) * 0.9))
+		draw_circle(sp, 1.6 if i % 3 != 0 else 2.6, Color(head_col.r, head_col.g, head_col.b, twinkle))
+	# Неоновое свечение линии горизонта
+	draw_line(Vector2(0.0, horizon_y), Vector2(VIEW_W, horizon_y), Color(border_col.r, border_col.g, border_col.b, 0.45), 6.0)
+	draw_line(Vector2(0.0, horizon_y), Vector2(VIEW_W, horizon_y), head_col.darkened(0.2), 1.5)
+
+	# Пол арены в перспективе
+	var fl_tl: Vector2 = project_3d(0.0, 0.0, 0.0)
+	var fl_tr: Vector2 = project_3d(GRID_WIDTH, 0.0, 0.0)
+	var fl_br: Vector2 = project_3d(GRID_WIDTH, GRID_HEIGHT, 0.0)
+	var fl_bl: Vector2 = project_3d(0.0, GRID_HEIGHT, 0.0)
+	draw_colored_polygon(PackedVector2Array([fl_tl, fl_tr, fl_br, fl_bl]), grid_col.darkened(0.38))
+
+	# Сетка пола
+	for x in range(GRID_WIDTH + 1):
+		draw_line(project_3d(x, 0.0, 0.0), project_3d(x, GRID_HEIGHT, 0.0), grid_col.lightened(0.15), 1.1)
+	for y in range(GRID_HEIGHT + 1):
+		draw_line(project_3d(0.0, y, 0.0), project_3d(GRID_WIDTH, y, 0.0), grid_col.lightened(0.15), 1.1)
+
+	# 3D-бортики (задняя, левая и правая стены)
+	var wall_h: float = 30.0
+	var wt_tl: Vector2 = project_3d(0.0, 0.0, wall_h)
+	var wt_tr: Vector2 = project_3d(GRID_WIDTH, 0.0, wall_h)
+	var wt_bl: Vector2 = project_3d(0.0, GRID_HEIGHT, wall_h)
+	var wt_br: Vector2 = project_3d(GRID_WIDTH, GRID_HEIGHT, wall_h)
+	draw_colored_polygon(PackedVector2Array([fl_tl, fl_tr, wt_tr, wt_tl]), border_col.darkened(0.25))
+	draw_colored_polygon(PackedVector2Array([fl_tl, fl_bl, wt_bl, wt_tl]), border_col.darkened(0.45))
+	draw_colored_polygon(PackedVector2Array([fl_tr, fl_br, wt_br, wt_tr]), border_col.darkened(0.45))
+	draw_line(wt_tl, wt_tr, head_col.darkened(0.25), 2.5)
+	draw_line(wt_tl, wt_bl, border_col.lightened(0.25), 2.2)
+	draw_line(wt_tr, wt_br, border_col.lightened(0.25), 2.2)
+	draw_polyline(PackedVector2Array([fl_tl, fl_tr, fl_br, fl_bl, fl_tl]), border_col.lightened(0.1), 3.0)
+
+	# Плавные позиции сегментов змейки
+	var prog: float = clamp(move_timer / move_delay, 0.0, 1.0)
+	if state == State.GAME_OVER or paused:
+		prog = 1.0
+	var snake_gpos: Array[Vector2] = []
+	for i in range(snake.size()):
+		var curr: Vector2i = snake[i]
+		var prev: Vector2i = prev_snake[min(i, prev_snake.size() - 1)] if prev_snake.size() > 0 else curr
+		var gx: float = float(curr.x)
+		var gy: float = float(curr.y)
+		if abs(curr.x - prev.x) <= 1 and abs(curr.y - prev.y) <= 1:
+			gx = lerp(float(prev.x), float(curr.x), prog)
+			gy = lerp(float(prev.y), float(curr.y), prog)
+		snake_gpos.append(Vector2(gx + 0.5, gy + 0.5))
+
+	# Сначала рисуем тени на полу
+	for p3 in snake_gpos:
+		var sh: Vector2 = project_3d(p3.x, p3.y, 0.0)
+		var r_sh: float = 17.5 * persp_at(p3.y)
+		draw_circle(sh, r_sh, Color(0, 0, 0, 0.34))
+
+	# Соединительные цилиндры между соседними сегментами (чтобы змейка была гладкой)
+	for i in range(snake_gpos.size() - 1):
+		var a: Vector2 = snake_gpos[i]
+		var b: Vector2 = snake_gpos[i + 1]
+		if a.distance_to(b) <= 1.6:
+			var avg_p: float = persp_at((a.y + b.y) * 0.5)
+			var pa_top: Vector2 = project_3d(a.x, a.y, 16.0)
+			var pb_top: Vector2 = project_3d(b.x, b.y, 16.0)
+			var pa_bot: Vector2 = project_3d(a.x, a.y, 7.0)
+			var pb_bot: Vector2 = project_3d(b.x, b.y, 7.0)
+			draw_line(pa_bot, pb_bot, outline_col, 31.0 * avg_p, true)
+			draw_line(pa_top, pb_top, body_col, 26.0 * avg_p, true)
+
+	# Сортируем все объёмные объекты по глубине
+	var draw_list: Array[Dictionary] = []
+	for obs in obstacles:
+		draw_list.append({"y": float(obs.y) + 0.5, "type": "obs", "pos": obs})
+	draw_list.append({"y": float(food.y) + 0.5, "type": "food", "pos": food})
+	if bonus_active:
+		draw_list.append({"y": float(bonus_food.y) + 0.5, "type": "bonus", "pos": bonus_food})
+	for i in range(snake_gpos.size()):
+		draw_list.append({"y": snake_gpos[i].y, "type": "snake", "gp": snake_gpos[i], "is_head": i == 0})
+	for p in particles_3d:
+		draw_list.append({"y": float(p["gy"]), "type": "part", "p": p})
+
+	draw_list.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["y"]) < float(b["y"]))
+
+	var pulse: float = 1.0 + 0.14 * sin(anim_time * 6.0)
+	for item in draw_list:
+		match String(item["type"]):
+			"obs":
+				var o: Vector2i = item["pos"]
+				draw_3d_box(o.x + 0.06, o.y + 0.06, 0.88, 0.88, 36.0, obs_col.lightened(0.14), obs_col.darkened(0.28), obs_border_col)
+			"food":
+				var f: Vector2i = item["pos"]
+				var f_h: float = 17.0 + 5.0 * sin(anim_time * 5.0)
+				var fc_base: Vector2 = project_3d(f.x + 0.5, f.y + 0.5, 0.0)
+				var fc_top: Vector2 = project_3d(f.x + 0.5, f.y + 0.5, f_h)
+				var fp: float = persp_at(f.y + 0.5)
+				var rad: float = 15.0 * fp * pulse
+				draw_circle(fc_base, rad * (0.95 - f_h * 0.01), Color(0, 0, 0, 0.36))
+				draw_circle(fc_top, rad * 1.45, Color(food_col.r, food_col.g, food_col.b, 0.24))
+				draw_circle(fc_top, rad, food_col)
+				draw_circle(fc_top + Vector2(-rad * 0.3, -rad * 0.3), rad * 0.32, Color(1, 1, 1, 0.72))
+			"bonus":
+				var b: Vector2i = item["pos"]
+				var b_h: float = 24.0 + 7.0 * sin(anim_time * 8.0)
+				var bc_base: Vector2 = project_3d(b.x + 0.5, b.y + 0.5, 0.0)
+				var bc_top: Vector2 = project_3d(b.x + 0.5, b.y + 0.5, b_h)
+				var bp: float = persp_at(b.y + 0.5)
+				var brad: float = 21.0 * bp * (1.0 + 0.16 * sin(anim_time * 9.0))
+				draw_circle(bc_base, brad * 0.9, Color(0, 0, 0, 0.4))
+				draw_circle(bc_top, brad * 1.5, Color(bonus_col.r, bonus_col.g, bonus_col.b, 0.28))
+				draw_circle(bc_top, brad, bonus_col)
+				draw_circle(bc_top, brad * 0.36, Color.WHITE)
+			"snake":
+				var gp: Vector2 = item["gp"]
+				var is_head: bool = bool(item["is_head"])
+				var sp: float = persp_at(gp.y)
+				var r: float = (18.5 if is_head else 16.0) * sp
+				var bot: Vector2 = project_3d(gp.x, gp.y, 7.0)
+				var top: Vector2 = project_3d(gp.x, gp.y, 17.5 if is_head else 15.5)
+				# Объёмный нижний контур-сфера + верхняя сфера + блик
+				draw_circle(bot, r, outline_col)
+				draw_circle(top, r * 0.96, head_col if is_head else body_col)
+				draw_circle(top + Vector2(-r * 0.28, -r * 0.3), r * 0.28, Color(1, 1, 1, 0.35 if is_head else 0.22))
+				if is_head:
+					var dv: Vector2 = Vector2(direction.x, direction.y)
+					var perp: Vector2 = Vector2(-dv.y, dv.x)
+					if int(anim_time * 1.6) % 3 == 0:
+						var t_base: Vector2 = project_3d(gp.x + dv.x * 0.42, gp.y + dv.y * 0.42, 16.0)
+						var t_tip: Vector2 = project_3d(gp.x + dv.x * 0.85, gp.y + dv.y * 0.85, 14.0)
+						draw_line(t_base, t_tip, food_col, 3.0 * sp)
+					var eye1: Vector2 = project_3d(gp.x + dv.x * 0.16 + perp.x * 0.2, gp.y + dv.y * 0.16 + perp.y * 0.2, 22.0)
+					var eye2: Vector2 = project_3d(gp.x + dv.x * 0.16 - perp.x * 0.2, gp.y + dv.y * 0.16 - perp.y * 0.2, 22.0)
+					draw_circle(eye1, 4.0 * sp, Color.BLACK)
+					draw_circle(eye2, 4.0 * sp, Color.BLACK)
+					draw_circle(eye1 + Vector2(-1.0, -1.0), 1.4 * sp, Color.WHITE)
+					draw_circle(eye2 + Vector2(-1.0, -1.0), 1.4 * sp, Color.WHITE)
+			"part":
+				var p: Dictionary = item["p"]
+				var alpha: float = clamp(float(p["life"]) / 0.52, 0.0, 1.0)
+				var pc: Vector2 = project_3d(float(p["gx"]), float(p["gy"]), float(p["h"]))
+				var pcol: Color = p["color"]
+				draw_circle(pc, 6.5 * persp_at(float(p["gy"])) * alpha, Color(pcol.r, pcol.g, pcol.b, alpha))
+
+	draw_centered_text("2x ТАП ПО ПОЛЮ — 2D / 3D", offset_y + GRID_HEIGHT * CELL_SIZE + 22.0, 17, muted_col)
 
 func draw_smooth_snake() -> void:
 	var t: Dictionary = theme()
@@ -715,6 +981,7 @@ func _draw() -> void:
 
 		State.PLAYING, State.GAME_OVER:
 			draw_button(btn_to_menu, "МЕНЮ", false, 22)
+			draw_button(btn_toggle_3d, "3D" if not is_3d_mode else "2D", is_3d_mode, 24)
 			draw_button(btn_pause, "▶" if paused else "II", paused, 26)
 			var mult: int = current_combo_mult()
 			var hdr: String = "СЧЁТ: %d  РЕКОРД: %d" % [score, high_score]
@@ -732,37 +999,40 @@ func _draw() -> void:
 				var left_to_bonus: int = 5 - (food_eaten_count % 5)
 				draw_centered_text("БОНУС x3 ЧЕРЕЗ: %d" % left_to_bonus, offset_y - 10, 19, bonus_col)
 
-			draw_rect(Rect2(offset_x - 4, offset_y - 4, board_w + 8, board_h + 8), border_col, false, 4.0)
+			if is_3d_mode:
+				draw_3d_scene()
+			else:
+				draw_rect(Rect2(offset_x - 4, offset_y - 4, board_w + 8, board_h + 8), border_col, false, 4.0)
 
-			for x in range(GRID_WIDTH + 1):
-				draw_line(Vector2(offset_x + x * CELL_SIZE, offset_y), Vector2(offset_x + x * CELL_SIZE, offset_y + board_h), grid_col, 1.0)
-			for y in range(GRID_HEIGHT + 1):
-				draw_line(Vector2(offset_x, offset_y + y * CELL_SIZE), Vector2(offset_x + board_w, offset_y + y * CELL_SIZE), grid_col, 1.0)
+				for x in range(GRID_WIDTH + 1):
+					draw_line(Vector2(offset_x + x * CELL_SIZE, offset_y), Vector2(offset_x + x * CELL_SIZE, offset_y + board_h), grid_col, 1.0)
+				for y in range(GRID_HEIGHT + 1):
+					draw_line(Vector2(offset_x, offset_y + y * CELL_SIZE), Vector2(offset_x + board_w, offset_y + y * CELL_SIZE), grid_col, 1.0)
 
-			for obs in obstacles:
-				var rect: Rect2 = Rect2(offset_x + obs.x * CELL_SIZE + 3, offset_y + obs.y * CELL_SIZE + 3, CELL_SIZE - 6, CELL_SIZE - 6)
-				draw_rect(rect, obs_col, true)
-				draw_rect(rect, obs_border_col, false, 2.5)
+				for obs in obstacles:
+					var rect: Rect2 = Rect2(offset_x + obs.x * CELL_SIZE + 3, offset_y + obs.y * CELL_SIZE + 3, CELL_SIZE - 6, CELL_SIZE - 6)
+					draw_rect(rect, obs_col, true)
+					draw_rect(rect, obs_border_col, false, 2.5)
 
-			var pulse: float = 1.0 + 0.1 * sin(anim_time * 6.0)
-			var food_c: Vector2 = cell_to_px(food)
-			draw_circle(food_c, CELL_SIZE * 0.56 * pulse, Color(food_col.r, food_col.g, food_col.b, 0.25))
-			draw_circle(food_c, CELL_SIZE * 0.36 * pulse, food_col)
+				var pulse: float = 1.0 + 0.1 * sin(anim_time * 6.0)
+				var food_c: Vector2 = cell_to_px(food)
+				draw_circle(food_c, CELL_SIZE * 0.56 * pulse, Color(food_col.r, food_col.g, food_col.b, 0.25))
+				draw_circle(food_c, CELL_SIZE * 0.36 * pulse, food_col)
 
-			if bonus_active:
-				var bpulse: float = 1.0 + 0.16 * sin(anim_time * 9.0)
-				var bonus_c: Vector2 = cell_to_px(bonus_food)
-				draw_circle(bonus_c, CELL_SIZE * 0.92 * bpulse, Color(bonus_col.r, bonus_col.g, bonus_col.b, 0.25))
-				draw_circle(bonus_c, CELL_SIZE * 0.64 * bpulse, bonus_col)
-				draw_circle(bonus_c, CELL_SIZE * 0.22, Color.WHITE)
+				if bonus_active:
+					var bpulse: float = 1.0 + 0.16 * sin(anim_time * 9.0)
+					var bonus_c: Vector2 = cell_to_px(bonus_food)
+					draw_circle(bonus_c, CELL_SIZE * 0.92 * bpulse, Color(bonus_col.r, bonus_col.g, bonus_col.b, 0.25))
+					draw_circle(bonus_c, CELL_SIZE * 0.64 * bpulse, bonus_col)
+					draw_circle(bonus_c, CELL_SIZE * 0.22, Color.WHITE)
 
-			draw_smooth_snake()
+				draw_smooth_snake()
 
-			for p in particles:
-				var alpha: float = clamp(float(p["life"]) / 0.42, 0.0, 1.0)
-				var p_pos: Vector2 = p["pos"]
-				var pcol: Color = p["color"]
-				draw_circle(p_pos, 5.5 * alpha, Color(pcol.r, pcol.g, pcol.b, alpha))
+				for p in particles:
+					var alpha: float = clamp(float(p["life"]) / 0.42, 0.0, 1.0)
+					var p_pos: Vector2 = p["pos"]
+					var pcol: Color = p["color"]
+					draw_circle(p_pos, 5.5 * alpha, Color(pcol.r, pcol.g, pcol.b, alpha))
 
 			if control_mode == "buttons":
 				draw_button(btn_up, "▲", active_dir_btn == "up", 30)
